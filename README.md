@@ -16,7 +16,7 @@ This is not an official eduVPN project.
 - Windows 11, x64. Windows on ARM is not supported by the script.
 - An administrator password or account for the UAC prompt. The account you build with does not
   have to be an administrator itself.
-- An internet connection and plenty of free disk space: two Visual Studio versions may be installed.
+- An internet connection and plenty of free disk space for Visual Studio.
 
 ## Usage
 
@@ -44,7 +44,6 @@ the license terms of the software it installs.
 | `-VcpkgDir <path>` | `%USERPROFILE%\vcpkg` | Where to install vcpkg. The path must not contain spaces, and other users should not be able to write to it. |
 | `-SourceDir <path>` | `%USERPROFILE%\source\repos\eduVPN` | Where to clone the eduVPN source code. An existing clone stays at its own version. |
 | `-SkipSource` | off | Do not clone the eduVPN source code. |
-| `-SkipVS2022` | off | Never install the Visual Studio 2022 Build Tools. |
 
 ## What it installs
 
@@ -56,7 +55,6 @@ the license terms of the software it installs.
 | WiX Toolset 3.14.1 | WiX 4 and later do not work with eduVPN. |
 | vcpkg | Latest version of its `master` branch. Also sets `VCPKG_ROOT` and the MSBuild integration for your account. |
 | eduVPN source code | A pinned commit, including submodules. |
-| Visual Studio 2022 Build Tools | Needed by OpenVPN, see below. |
 
 ## Security
 
@@ -126,9 +124,6 @@ run `git switch master` first.
 
 ## Differences from the eduVPN documentation
 
-- **Visual Studio 2022 Build Tools.** The documentation only lists Visual Studio 2026, but the
-  CMake presets in the OpenVPN submodule use the `Visual Studio 17 2022` generator. The script
-  installs the 2022 tools too, unless an existing clone in `-SourceDir` no longer needs them.
 - **.NET Framework 4.8 and 4.8.1 targeting packs** are added, because the C# projects target them.
 - **The source code** is pinned instead of the latest version.
 - **vcpkg** goes in your user folder instead of `C:\ProgramData`, where other users of the computer
@@ -176,7 +171,10 @@ describes how to do that.
 
 - **Visual Studio setup fails or components are missing:** look at the `dd_*.log` files in the
   folder that the administrator window mentions.
-- **CMake cannot find Visual Studio 17 2022:** run the script again without `-SkipVS2022`.
+- **CMake cannot find Visual Studio 17 2022:** the script installs only Visual Studio 2026, as the
+  eduVPN documentation says, but the CMake presets in the OpenVPN submodule name the
+  `Visual Studio 17 2022` generator. To install the 2022 Build Tools as well, change
+  `$needs2022 = $false` in the script to `$needs2022 = (Test-NeedsVS2022)` and run it again.
 - **The build uses the wrong vcpkg:** remove *vcpkg package manager* in the Visual Studio Installer.
 - **`go`, `git` or `VCPKG_ROOT` is not found:** open a new command prompt, so that it picks up the
   changed environment.

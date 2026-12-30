@@ -11,7 +11,6 @@
     Installers (as administrator, after one UAC prompt):
       - .NET Framework 3.5 (needed by WiX)
       - Visual Studio 2026 Community with the required workloads and components
-      - Visual Studio 2022 Build Tools, only if the OpenVPN submodule asks for them
       - Go (latest stable)
       - WiX Toolset 3.14.1
 
@@ -39,9 +38,6 @@ param(
 
     # Do not clone the eduVPN source code.
     [switch]$SkipSource,
-
-    # Never install the Visual Studio 2022 Build Tools.
-    [switch]$SkipVS2022,
 
     # Internal: used by the script when it starts its administrator part.
     [switch]$MachineSetup,
@@ -432,7 +428,10 @@ if ($VcpkgDir -notmatch '^[A-Za-z]:\\\S+$') {
     throw "The vcpkg folder must be a full path without spaces (now: $VcpkgDir). Choose another one with -VcpkgDir."
 }
 
-$needs2022 = -not $SkipVS2022 -and (Test-NeedsVS2022)
+# The Visual Studio 2022 Build Tools are not installed. To turn that on again, for example if CMake
+# reports that it cannot find "Visual Studio 17 2022", replace $false by (Test-NeedsVS2022).
+# $needs2022 = (Test-NeedsVS2022)
+$needs2022 = $false
 
 Write-Step 'Installers (a new window opens after the administrator prompt)'
 $command = Get-ElevatedCommand -ScriptPath $PSCommandPath -WithVS2022 $needs2022
@@ -484,9 +483,6 @@ foreach ($name in $checks.Keys) {
 
 if ($vsPath -and (Test-Path -LiteralPath (Join-Path $vsPath 'VC\vcpkg\vcpkg.exe'))) {
     Write-Warning "Visual Studio's own vcpkg is installed too. If the build picks the wrong one, remove 'vcpkg package manager' in the Visual Studio Installer."
-}
-if ($SkipVS2022) {
-    Write-Warning 'OpenVPN may need Visual Studio 2022, which was skipped because of -SkipVS2022.'
 }
 if ($script:RebootNeeded) { Write-Warning 'Restart Windows before building.' }
 if ($missing.Count -gt 0) {
