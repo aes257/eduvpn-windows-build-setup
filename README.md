@@ -1,14 +1,17 @@
 # eduVPN Windows build environment setup
 
-A PowerShell script that prepares a clean Windows 11 machine for building the
-[eduVPN client for Windows](https://codeberg.org/eduVPN/windows).
+Two PowerShell scripts for building the
+[eduVPN client for Windows](https://codeberg.org/eduVPN/windows) on Windows 11:
 
-It automates the *Pre-requisites* section of the eduVPN
+- `setup-eduvpn-windows-build.ps1` prepares a clean machine.
+- `update-eduvpn-windows-build.ps1` keeps it up to date, see [Keeping it safe](#keeping-it-safe).
+
+The setup script automates the *Pre-requisites* section of the eduVPN
 [development documentation](https://codeberg.org/eduVPN/windows/src/branch/master/doc/Development.md).
 This is not an official eduVPN project.
 
-> **Status:** the script passes a syntax check in PowerShell 7.7.1, and its helper functions
-> were tested with stand-ins on macOS. It has not yet been run on Windows. Try it in a virtual
+> **Status:** both scripts pass a syntax check in PowerShell 7.7.1, and their functions were
+> tested with stand-ins on macOS. They have not yet been run on Windows. Try them in a virtual
 > machine first, and take a snapshot before you start.
 
 ## Requirements
@@ -85,42 +88,67 @@ What this does not protect against:
   not treat the UAC prompt as a hard security boundary. For stronger separation, build with a
   standard account and enter a separate administrator's password at the prompt.
 
+## Keeping it safe
+
+Run the update script at least once a month, and before every release. Close Visual Studio, open a
+normal PowerShell window, **not** as administrator, and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\update-eduvpn-windows-build.ps1
+```
+
+| Component | Why it matters | What the script does |
+| --- | --- | --- |
+| vcpkg | Decides the version of OpenSSL and other libraries **inside eduVPN** | Updates it to the newest `master` |
+| Go | Its standard library, including TLS, ends up **inside eduVPN** | Updates to the latest stable release |
+| eduVPN source code | Contains OpenVPN, WireGuard and eduvpn-common, and pins the Go version for WireGuard | Reports new changes; updates only with `-SourceCommit` |
+| Visual Studio 2026 (and 2022, if installed) | Its compilers and runtime libraries end up **inside eduVPN** | Updates every installed edition, also ones you use for other work |
+| Git for Windows | Processes downloaded source code | Updates to the latest release |
+| Windows, with .NET Framework | Protects the build computer itself | Reports waiting updates; install them in Settings |
+| WiX 3.14.1 | Builds the installers | Reports a newer version 3; none is expected, because WiX 3 is no longer developed |
+
+The same security rules apply as for the setup script: Visual Studio, Git and Go are updated as
+administrator after a signature check, the rest runs without administrator rights. If one update
+fails, the others still run, and the script lists at the end what failed or needs your attention.
+
+**Always rebuild afterwards.** An update does not change what you built earlier:
+
+```bat
+nmake clean cleandeps
+nmake builddeps
+nmake setup
+```
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `-VcpkgDir <path>` | `VCPKG_ROOT` | The vcpkg folder. Everything in it that is not part of vcpkg is deleted when there is an update. The script stops if it finds changes of your own there. |
+| `-SourceDir <path>` | `%USERPROFILE%\source\repos\eduVPN` | The eduVPN source code. |
+| `-SourceCommit <hash>` | none | Move the source code to this commit. |
+
+The script cannot update everything. Some tools are pinned inside the eduVPN source code, such as
+`nuget.exe`, the LLVM compiler and the NuGet packages. Only a newer version of the source code
+updates those. Also check once a year whether your Windows version is still supported.
+
 ### Updating the eduVPN source code
 
-Look at what changed before you use it. In the source folder, without administrator rights:
+The source code is not updated automatically, so that you can look at the changes first. In the
+source folder:
 
 ```bat
-git fetch origin
 git log -p --submodule=log HEAD..origin/master
-git checkout --detach <commit you reviewed>
-git submodule update --init --recursive
 ```
 
-This shows only the titles of the changes in submodules; review those in the submodule itself.
-Then run `nmake clean cleandeps builddeps`. To change the version for new
-installations, update `$SourceCommit` at the top of the script.
+This shows only the titles of the changes in submodules; review those in the submodule itself. Then
+run the update script with `-SourceCommit` and the full hash of the commit you reviewed. If you used
+`nmake register`, run `nmake unregister` before that.
 
-### Updating vcpkg
+For new installations, update `$SourceCommit` at the top of the setup script.
 
-vcpkg decides which versions of OpenSSL and other libraries are built, so do not let it get old,
-especially for releases. The script does not update an existing vcpkg folder. To do that, run this
-in a normal command prompt:
-
-```bat
-cd /d "%VCPKG_ROOT%"
-git clean -fdx
-git pull
-bootstrap-vcpkg.bat -disableMetrics
-```
-
-These are the steps from the eduVPN documentation. `git clean -fdx` deletes everything in the vcpkg
-folder that is not part of vcpkg itself. Then rebuild the dependencies with
-`nmake cleandeps builddeps` in the eduVPN source folder.
+### vcpkg and OpenSSL
 
 **Why `master` and not the latest official release:** on 29 December 2026, `master` had OpenSSL 3.5.10,
 which is supported until April 2030. The latest release, 2026.10.16, still builds OpenSSL 3.6.5, the
-last version of a branch that is no longer supported. If `git pull` says that you are not on a branch,
-run `git switch master` first.
+last version of a branch that is no longer supported.
 
 ## Differences from the eduVPN documentation
 
