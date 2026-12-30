@@ -13,7 +13,7 @@
       - Visual Studio 2026 Community with the required workloads and components
       - Go (latest stable)
       - WiX Toolset 3.14.1
-      - Minisign (every nmake command needs it, also without a signing key)
+      - Minisign, latest release (every nmake command needs it, also without a signing key)
 
     Everything else (as you, without administrator rights):
       - vcpkg, latest version of its master branch, with VCPKG_ROOT and MSBuild integration
@@ -60,8 +60,6 @@ $VcpkgUrl = 'https://github.com/microsoft/vcpkg.git'
 $WixUrl = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314.exe'
 $WixSha256 = '6BF6D03D6923D9EF827AE1D943B90B42B8EBB1B0F68EF6D55F868FA34C738A29'
 
-$MinisignUrl = 'https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip'
-$MinisignSha256 = 'C96DBA875B7B8AD9C0E5F1341182EE1854F03F8B0315DFD7FAA39A9770297BF9'
 $MinisignDir = Join-Path $env:ProgramFiles 'Minisign'
 
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -321,20 +319,41 @@ function Add-MachinePath([string]$Directory) {
     [Environment]::SetEnvironmentVariable('EDUVPN_SETUP_REFRESH', $null, 'Machine')
 }
 
+function Get-MinisignUpdate {
+    # Returns the latest Minisign release, or nothing if that is installed.
+    #
+    # The version is kept in a file, because the administrator part should not run minisign.exe:
+    # it has no publisher signature that can be checked.
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/jedisct1/minisign/releases/latest' -UseBasicParsing
+    $versionFile = Join-Path $MinisignDir 'version.txt'
+    $installed = '(unknown version or not installed)'
+    if ((Test-Path -LiteralPath (Join-Path $MinisignDir 'minisign.exe')) -and (Test-Path -LiteralPath $versionFile)) {
+        $installed = ([string](Get-Content -LiteralPath $versionFile -Raw)).Trim()
+    }
+    if ($installed -eq $release.tag_name) { Write-Host "Minisign ${installed}: up to date"; return }
+    Write-Host "Minisign ${installed}: $($release.tag_name) is available"
+    return $release
+}
+
 function Install-Minisign {
     # The eduVPN Makefile starts minisign.exe for every target, so nmake stops if it is not there.
-    $exe = Join-Path $MinisignDir 'minisign.exe'
-    if (Test-Path -LiteralPath $exe) {
-        Write-Host 'Already installed.'
-    }
-    else {
-        $file = Get-Download -Url $MinisignUrl -FileName 'minisign.zip' -Sha256 $MinisignSha256
+    $release = Get-MinisignUpdate
+    if ($release) {
+        $asset = $release.assets | Where-Object { $_.name -match '^minisign-[0-9.]+-win64\.zip$' } | Select-Object -First 1
+        if (-not $asset) { throw "No Windows version found in Minisign $($release.tag_name)." }
+        # The hash comes from the same site as the file. It detects a damaged download, but does not
+        # prove who made it.
+        $file = Get-Download -Url $asset.browser_download_url -FileName 'minisign.zip' -Sha256 ($asset.digest -replace '^sha256:')
         $unpacked = Join-Path $WorkDir 'minisign'
         Expand-Archive -LiteralPath $file -DestinationPath $unpacked
+        $new = Get-ChildItem -LiteralPath $unpacked -Recurse -Filter 'minisign.exe' |
+            Where-Object { $_.Directory.Name -eq 'x86_64' } | Select-Object -First 1
+        if (-not $new) { throw "minisign.exe for x64 was not found in $($asset.name)." }
         $null = New-Item -ItemType Directory -Path $MinisignDir -Force
         # Copy and not move, so that the file gets the permissions of Program Files.
-        Copy-Item -LiteralPath (Join-Path $unpacked 'minisign-win64\x86_64\minisign.exe') -Destination $exe
-        Write-Host "Installed in $MinisignDir"
+        Copy-Item -LiteralPath $new.FullName -Destination (Join-Path $MinisignDir 'minisign.exe') -Force
+        Set-Content -LiteralPath (Join-Path $MinisignDir 'version.txt') -Value $release.tag_name -Encoding ASCII
+        Write-Host "Installed Minisign $($release.tag_name) in $MinisignDir"
     }
     Add-MachinePath $MinisignDir
 }

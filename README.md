@@ -56,7 +56,7 @@ the license terms of the software it installs.
 | Visual Studio 2026 Community | .NET and C++ desktop workloads, x64/x86 and ARM64 tools, Spectre-mitigated libraries, Windows 11 SDK, CMake and Python 3. Git too, if it is not installed yet. |
 | Go | Latest stable release. |
 | WiX Toolset 3.14.1 | WiX 4 and later do not work with eduVPN. |
-| Minisign 2.0.1 | In `C:\Program Files\Minisign`, which is added to the `PATH` of the computer. The eduVPN documentation only mentions it for signing, but without it every `nmake` command stops, `nmake builddeps` included. |
+| Minisign | Latest official release, in `C:\Program Files\Minisign`, which is added to the `PATH` of the computer. The eduVPN documentation only mentions it for signing, but without it every `nmake` command stops, `nmake builddeps` included. |
 | vcpkg | Latest version of its `master` branch. Also sets `VCPKG_ROOT` and the MSBuild integration for your account. |
 | eduVPN source code | A pinned commit, including submodules. |
 
@@ -65,13 +65,14 @@ the license terms of the software it installs.
 - **Only the installers run as administrator.** vcpkg, Git and the source code are handled with
   your normal rights, in your own user folder. The script refuses to start as administrator, so
   accounts that are always elevated, such as the built-in Administrator, cannot use it.
-- **Every installer is checked before it runs as administrator:**
+- **Every download for the administrator part is checked first:**
 
   | Download | Check |
   | --- | --- |
   | Visual Studio, .NET Framework 3.5 | Microsoft signature |
   | Go | Google signature, and the hash from go.dev |
-  | WiX, Minisign | Hash fixed in the script |
+  | WiX | Hash fixed in the script |
+  | Minisign | Hash from GitHub, the same site as the download. This detects a damaged file, but not a tampered release. The script never runs Minisign as administrator. |
 
 - **Installers cannot be swapped after the check.** They are downloaded to, and unpacked in, a
   folder that only administrators can change.
@@ -105,11 +106,16 @@ powershell -ExecutionPolicy Bypass -File .\update-eduvpn-windows-build.ps1
 | eduVPN source code | Contains OpenVPN, WireGuard and eduvpn-common, and pins the Go version for WireGuard | Reports new changes; updates only with `-SourceCommit` |
 | Visual Studio 2026 (and 2022, if installed) | Its compilers and runtime libraries end up **inside eduVPN** | Updates every installed edition, also ones you use for other work |
 | Git for Windows | Processes downloaded source code | Updates to the latest release |
+| Minisign | Signs releases, and runs with every `nmake` command | Updates to the latest release |
 | Windows, with .NET Framework | Protects the build computer itself | Reports waiting updates; install them in Settings |
 | WiX 3.14.1 | Builds the installers | Reports a newer version 3; none is expected, because WiX 3 is no longer developed |
 
+The script first compares versions, and downloads and installs only what is out of date. If Visual
+Studio, Git, Go and Minisign are all up to date, there is no administrator prompt.
+
 The same security rules apply as for the setup script: Visual Studio, Git and Go are updated as
-administrator after a signature check, the rest runs without administrator rights. The update script
+administrator after a signature check, and Minisign after a hash check. The rest runs without
+administrator rights. The update script
 also downloads `vcpkg.exe` itself and requires a valid Microsoft signature, instead of running
 `bootstrap-vcpkg.bat`. If one update fails, the others still run. The script then ends with a list of
 what failed, and does not show the build commands: solve the problem and run it again before you build.

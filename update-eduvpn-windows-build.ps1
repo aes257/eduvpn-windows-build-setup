@@ -10,11 +10,15 @@
       - Visual Studio 2026, and 2022 if it is installed (compilers, Windows SDK, CMake, MSBuild)
       - Git for Windows
       - Go (latest stable)
+      - Minisign
 
     Everything else (as you, without administrator rights):
       - vcpkg, which decides the version of OpenSSL and other libraries
       - The eduVPN source code: only reports new changes, unless you give -SourceCommit
       - Windows and WiX: only reports whether updates are available
+
+    It first compares versions, and downloads and installs only what is out of date. If Visual Studio,
+    Git, Go and Minisign are all up to date, there is no administrator prompt.
 
     If one update fails, the others still run, and the script ends with an error. Updates only reach eduVPN when you rebuild it with
     its dependencies; if all went well, the script shows the commands for that.
@@ -48,10 +52,12 @@ $ProgressPreference = 'SilentlyContinue'   # Makes Invoke-WebRequest much faster
 
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $GoExe = Join-Path $env:ProgramFiles 'Go\bin\go.exe'
+$MinisignDir = Join-Path $env:ProgramFiles 'Minisign'
 
 $script:RebootNeeded = $false
 $script:Failed = @()
 $script:Attention = @()
+$script:Updated = $false
 
 
 # --- Helpers (from the setup script; Get-ElevatedCommand differs) -----------
@@ -208,17 +214,35 @@ function Get-LatestGo {
     return $releases | Where-Object { $_.stable } | Select-Object -First 1
 }
 
-function Update-VisualStudio {
+function Get-VisualStudioUpdate {
+    # Returns the Visual Studio installations that are out of date.
     if (-not (Test-Path -LiteralPath $VsWhere)) { throw 'Visual Studio is not installed.' }
     $json = (& $VsWhere -products '*' -version '[17.0,19.0)' -format json -utf8) -join "`n"
     $instances = @($json | ConvertFrom-Json | ForEach-Object { $_ })
     if ($instances.Count -eq 0) { throw 'Visual Studio 2026 is not installed.' }
 
     foreach ($instance in $instances) {
+        $latest = $null
+        try {
+            # Every installation knows the address where its own update channel lists the latest version.
+            $content = (Invoke-WebRequest -Uri $instance.channelUri -UseBasicParsing).Content
+            if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+            if ($content -match '"buildVersion"\s*:\s*"([0-9]+(\.[0-9]+){1,3})"') { $latest = [version]$Matches[1] }
+        }
+        catch { Write-Host "Could not read the update channel: $_" }
+
+        $label = "$($instance.displayName) $($instance.installationVersion)"
+        if (-not $latest) { Write-Host "${label}: latest version unknown, updating to be sure"; $instance }
+        elseif ([version]$instance.installationVersion -lt $latest) { Write-Host "${label}: $latest is available"; $instance }
+        else { Write-Host "${label}: up to date" }
+    }
+}
+
+function Update-VisualStudio {
+    foreach ($instance in @(Get-VisualStudioUpdate)) {
         $major = ([version]$instance.installationVersion).Major
         $edition = ($instance.productId -split '\.')[-1].ToLowerInvariant()
         $channel = if ($major -eq 18) { 'stable' } else { 'release' }
-        Write-Host "$($instance.displayName) $($instance.installationVersion)"
 
         $file = Get-Download -Url "https://aka.ms/vs/$major/$channel/vs_$edition.exe" `
             -FileName "vs_${major}_$edition.exe" -Signer 'Microsoft Corporation'
@@ -229,32 +253,49 @@ function Update-VisualStudio {
     }
 }
 
-function Update-Git {
+function Get-InstalledGitVersion {
+    # git.exe in the cmd folder is only a launcher without version information, so use the version
+    # that the installer registered. It is written as in the name of the installer, such as 2.56.1.2.
+    $key = Get-ItemProperty 'HKLM:\SOFTWARE\GitForWindows' -ErrorAction SilentlyContinue
+    if ($key -and $key.PSObject.Properties['CurrentVersion']) { return [string]$key.CurrentVersion }
+    return ''
+}
+
+function Get-GitUpdate {
+    # Returns the installer of the latest Git for Windows, or nothing if that is installed.
+    if (-not (Get-Git)) { throw 'Git for Windows is not installed.' }
     $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -UseBasicParsing
-    $git = Get-Git
-    if (-not $git) { throw 'Git for Windows is not installed.' }
-    $installed = [string](Get-Item -LiteralPath $git).VersionInfo.ProductVersion
-    if ("v$installed" -eq $release.tag_name) {
-        Write-Host "Already up to date: $installed"
-        return
-    }
     $asset = $release.assets | Where-Object { $_.name -match '^Git-[0-9.]+-64-bit\.exe$' } | Select-Object -First 1
     if (-not $asset) { throw "No installer found in $($release.tag_name)." }
-    Write-Host "Updating from $installed to $($release.tag_name)"
+    $latest = $asset.name -replace '^Git-|-64-bit\.exe$'
+    $installed = Get-InstalledGitVersion
+    if ($installed -eq $latest) { Write-Host "Git for Windows ${installed}: up to date"; return }
+    Write-Host "Git for Windows ${installed}: $latest is available"
+    return $asset
+}
+
+function Update-Git {
+    $asset = Get-GitUpdate
+    if (-not $asset) { return }
     # The hash comes from the same site as the file, so the signature is what really counts.
     $file = Get-Download -Url $asset.browser_download_url -FileName 'git.exe' `
         -Sha256 ($asset.digest -replace '^sha256:') -Signer 'Johannes Schindelin'
     Invoke-Installer -File $file -Arguments '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
 }
 
-function Update-Go {
+function Get-GoUpdate {
+    # Returns the latest Go release, or nothing if that is installed.
     $release = Get-LatestGo
-    $goVersion = ''
-    if (Test-Path -LiteralPath $GoExe) { $goVersion = [string](& $GoExe version) }
-    if ($goVersion -match "\b$([regex]::Escape($release.version))(\s|$)") {
-        Write-Host "Already up to date: $goVersion"
-        return
-    }
+    $installed = 'Go: not installed'
+    if (Test-Path -LiteralPath $GoExe) { $installed = [string](& $GoExe version) }
+    if ($installed -match "\b$([regex]::Escape($release.version))(\s|$)") { Write-Host "${installed}: up to date"; return }
+    Write-Host "${installed}: $($release.version) is available"
+    return $release
+}
+
+function Update-Go {
+    $release = Get-GoUpdate
+    if (-not $release) { return }
     $msi = $release.files |
         Where-Object { $_.os -eq 'windows' -and $_.arch -eq 'amd64' -and $_.kind -eq 'installer' } |
         Select-Object -First 1
@@ -262,6 +303,94 @@ function Update-Go {
         -Sha256 $msi.sha256 -Signer 'Google LLC'
     Invoke-Installer -File (Join-Path $env:SystemRoot 'System32\msiexec.exe') `
         -Arguments "/i `"$file`" /passive /norestart"
+}
+
+# The next four functions are the same as in the setup script.
+
+function Add-ToPathValue {
+    # Returns the PATH value with the folder added at the end, or unchanged if it is already there.
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Directory
+    )
+    $present = $Value -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }
+    if ($present -contains $Directory.TrimEnd('\')) { return $Value }
+    return (($Value.TrimEnd(';') + ';' + $Directory).TrimStart(';'))
+}
+
+function Add-MachinePath([string]$Directory) {
+    # Edits the registry, because SetEnvironmentVariable would replace %SystemRoot% and the like
+    # in the existing PATH by fixed folders.
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $old = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if (-not $old) { throw 'Could not read the PATH of this computer.' }
+        $new = Add-ToPathValue -Value $old -Directory $Directory
+        if ($new -cne $old) { $key.SetValue('Path', $new, [Microsoft.Win32.RegistryValueKind]::ExpandString) }
+    }
+    finally { $key.Close() }
+    # Removing a variable that does not exist changes nothing, but tells Windows to read PATH again.
+    [Environment]::SetEnvironmentVariable('EDUVPN_SETUP_REFRESH', $null, 'Machine')
+}
+
+function Get-MinisignUpdate {
+    # Returns the latest Minisign release, or nothing if that is installed.
+    #
+    # The version is kept in a file, because the administrator part should not run minisign.exe:
+    # it has no publisher signature that can be checked.
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/jedisct1/minisign/releases/latest' -UseBasicParsing
+    $versionFile = Join-Path $MinisignDir 'version.txt'
+    $installed = '(unknown version or not installed)'
+    if ((Test-Path -LiteralPath (Join-Path $MinisignDir 'minisign.exe')) -and (Test-Path -LiteralPath $versionFile)) {
+        $installed = ([string](Get-Content -LiteralPath $versionFile -Raw)).Trim()
+    }
+    if ($installed -eq $release.tag_name) { Write-Host "Minisign ${installed}: up to date"; return }
+    Write-Host "Minisign ${installed}: $($release.tag_name) is available"
+    return $release
+}
+
+function Install-Minisign {
+    # The eduVPN Makefile starts minisign.exe for every target, so nmake stops if it is not there.
+    $release = Get-MinisignUpdate
+    if ($release) {
+        $asset = $release.assets | Where-Object { $_.name -match '^minisign-[0-9.]+-win64\.zip$' } | Select-Object -First 1
+        if (-not $asset) { throw "No Windows version found in Minisign $($release.tag_name)." }
+        # The hash comes from the same site as the file. It detects a damaged download, but does not
+        # prove who made it.
+        $file = Get-Download -Url $asset.browser_download_url -FileName 'minisign.zip' -Sha256 ($asset.digest -replace '^sha256:')
+        $unpacked = Join-Path $WorkDir 'minisign'
+        Expand-Archive -LiteralPath $file -DestinationPath $unpacked
+        $new = Get-ChildItem -LiteralPath $unpacked -Recurse -Filter 'minisign.exe' |
+            Where-Object { $_.Directory.Name -eq 'x86_64' } | Select-Object -First 1
+        if (-not $new) { throw "minisign.exe for x64 was not found in $($asset.name)." }
+        $null = New-Item -ItemType Directory -Path $MinisignDir -Force
+        # Copy and not move, so that the file gets the permissions of Program Files.
+        Copy-Item -LiteralPath $new.FullName -Destination (Join-Path $MinisignDir 'minisign.exe') -Force
+        Set-Content -LiteralPath (Join-Path $MinisignDir 'version.txt') -Value $release.tag_name -Encoding ASCII
+        Write-Host "Installed Minisign $($release.tag_name) in $MinisignDir"
+    }
+    Add-MachinePath $MinisignDir
+}
+
+function Test-MachineUpdate {
+    # Tells whether the administrator part has anything to do. If a check fails, the answer is yes:
+    # the administrator part checks again and reports the problem.
+    $needed = $false
+    foreach ($check in { Get-VisualStudioUpdate }, { Get-GitUpdate }, { Get-GoUpdate }, { Get-MinisignUpdate }) {
+        try { if (@(& $check).Count -gt 0) { $needed = $true } }
+        catch { Write-Host "Check failed: $_"; $needed = $true }
+    }
+    return $needed
+}
+
+function Test-VcpkgTool([string]$Path, [string]$Tag) {
+    # Tells whether this is the right version of vcpkg.exe, with a valid Microsoft signature.
+    # The signature comes first, so that an unchecked program is never started.
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') { return $false }
+    return ((& $Path version) -join ' ') -match "\b$([regex]::Escape($Tag))-"
 }
 
 function Update-Vcpkg {
@@ -286,32 +415,46 @@ function Update-Vcpkg {
     Invoke-Native $Git @('-C', $VcpkgDir, 'pull', '--ff-only', 'origin', 'master')
     $after = [string](& $Git -C $VcpkgDir rev-parse HEAD)
 
-    # Replaces bootstrap-vcpkg.bat, which runs its download without checking it. This is done every
-    # time, because the vcpkg.exe that is there now was never checked.
+    # Replaces bootstrap-vcpkg.bat, which runs its download without checking it.
     $metadata = Get-Content -LiteralPath (Join-Path $VcpkgDir 'scripts\vcpkg-tool-metadata.txt') -Raw
     if ($metadata -notmatch '(?m)^VCPKG_TOOL_RELEASE_TAG=([0-9A-Za-z.-]+)\s*$') { throw 'Could not find which vcpkg.exe belongs to this version.' }
     $tag = $Matches[1]
+    $exe = Join-Path $VcpkgDir 'vcpkg.exe'
+    if ($before -eq $after -and (Test-VcpkgTool -Path $exe -Tag $tag)) {
+        Write-Host "vcpkg.exe ${tag}: up to date"
+    }
+    else { Install-VcpkgTool -Git $Git -Path $exe -Tag $tag -Clean ($before -ne $after) }
+
+    $port = Get-Content -LiteralPath (Join-Path $VcpkgDir 'ports\openssl\vcpkg.json') -Raw | ConvertFrom-Json
+    $version = [string]($port.PSObject.Properties | Where-Object { $_.Name -like 'version*' } | Select-Object -First 1).Value
+    Assert-OpenSslSupported -Version $version
+}
+
+function Install-VcpkgTool {
+    param(
+        [Parameter(Mandatory = $true)][string]$Git,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Tag,
+        [Parameter(Mandatory = $true)][bool]$Clean
+    )
     $WorkDir = Join-Path $env:TEMP ('eduvpn-update-' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $WorkDir
     try {
-        $file = Get-Download -Url "https://github.com/microsoft/vcpkg-tool/releases/download/$tag/vcpkg.exe" `
+        $file = Get-Download -Url "https://github.com/microsoft/vcpkg-tool/releases/download/$Tag/vcpkg.exe" `
             -FileName 'vcpkg.exe' -Signer 'Microsoft Corporation'
-        if ($before -ne $after) { Invoke-Native $Git @('-C', $VcpkgDir, 'clean', '-fdxq') }
-        Move-Item -LiteralPath $file -Destination (Join-Path $VcpkgDir 'vcpkg.exe') -Force
+        if ($Clean) { Invoke-Native $Git @('-C', $VcpkgDir, 'clean', '-fdxq') }
+        Move-Item -LiteralPath $file -Destination $Path -Force
     }
     catch {
         # Do not leave an unchecked or outdated vcpkg.exe behind for the next build.
-        Remove-Item -LiteralPath (Join-Path $VcpkgDir 'vcpkg.exe') -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
         throw
     }
     finally {
         Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     $null = New-Item -ItemType File -Path (Join-Path $VcpkgDir 'vcpkg.disable-metrics') -Force
-
-    $port = Get-Content -LiteralPath (Join-Path $VcpkgDir 'ports\openssl\vcpkg.json') -Raw | ConvertFrom-Json
-    $version = [string]($port.PSObject.Properties | Where-Object { $_.Name -like 'version*' } | Select-Object -First 1).Value
-    Assert-OpenSslSupported -Version $version
+    $script:Updated = $true
 }
 
 function Assert-OpenSslSupported {
@@ -339,11 +482,12 @@ function Update-Source {
     if (-not (Test-Path -LiteralPath (Join-Path $SourceDir '.git'))) { throw "The eduVPN source code was not found in $SourceDir." }
     Invoke-Native $Git @('-C', $SourceDir, 'fetch', '--tags', 'origin')
 
-    if ($SourceCommit) {
+    if ($SourceCommit -and $SourceCommit -ne [string](& $Git -C $SourceDir rev-parse HEAD)) {
         # Git refuses this if it would overwrite local changes.
         Invoke-Native $Git @('-C', $SourceDir, '-c', 'advice.detachedHead=false', 'checkout', '--detach', $SourceCommit)
         Invoke-Native $Git @('-C', $SourceDir, 'submodule', 'sync', '--recursive')
         Invoke-Native $Git @('-C', $SourceDir, 'submodule', 'update', '--init', '--recursive')
+        $script:Updated = $true
     }
 
     Write-Host "Current version: $(& $Git -C $SourceDir log -1 '--format=%h, %cd, %s' --date=short)"
@@ -405,6 +549,7 @@ if ($MachineSetup) {
     Invoke-Update 'Visual Studio' { Update-VisualStudio }
     Invoke-Update 'Git for Windows' { Update-Git }
     Invoke-Update 'Go' { Update-Go }
+    Invoke-Update 'Minisign' { Install-Minisign }
 
     if ($script:Failed.Count -gt 0) {
         Write-Host "The downloads and log files are kept in $WorkDir (administrators only)."
@@ -427,7 +572,10 @@ if (Get-Process -Name 'devenv' -ErrorAction SilentlyContinue) {
 if (-not $VcpkgDir) { $VcpkgDir = [Environment]::GetEnvironmentVariable('VCPKG_ROOT', 'User') }
 if (-not $VcpkgDir) { $VcpkgDir = Join-Path $env:USERPROFILE 'vcpkg' }
 
-Invoke-Update 'Visual Studio, Git and Go (a new window opens after the administrator prompt)' {
+Invoke-Update 'Visual Studio, Git, Go and Minisign' {
+    if (-not (Test-MachineUpdate)) { return }
+    Write-Host 'Updating. A new window opens after the administrator prompt.'
+    $script:Updated = $true
     $command = Get-ElevatedCommand -ScriptPath $PSCommandPath
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
@@ -462,6 +610,9 @@ foreach ($name in $script:Failed) { Write-Host "  [FAIL] $name" -ForegroundColor
 Write-Host ''
 if ($script:Failed.Count -gt 0) {
     throw "Do not build yet. Not everything was updated: $($script:Failed -join ', '). Solve this and run the script again."
+}
+if (-not $script:Updated) {
+    Write-Host 'Everything was already up to date. If you have not rebuilt since the last update, do so now.'
 }
 Write-Host 'Updates only reach eduVPN when you rebuild it with its dependencies. In a NEW'
 Write-Host '"x64 Native Tools Command Prompt" for Visual Studio 2026, without administrator rights:'
