@@ -255,12 +255,23 @@ function New-ProtectedDirectory {
 function Get-ElevatedCommand {
     # Builds the command for the administrator part. It reads this script once, checks that it
     # is still the same file, and runs what it read. Changing the file meanwhile has no effect.
+    #
+    # PowerShell also looks for modules in the user's Documents folder, even for basic commands such
+    # as Join-Path. So the very first thing is to limit where programs and modules are found. Until
+    # then, use only .NET and no commands. The locations come from Windows itself, because a normal
+    # user can change environment variables.
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
         [Parameter(Mandatory = $true)][bool]$WithVS2022
     )
     $hash = (Get-FileHash -LiteralPath $ScriptPath -Algorithm SHA256).Hash
     $command = @'
+$system32 = [Environment]::SystemDirectory
+$env:PSModulePath = "$system32\WindowsPowerShell\v1.0\Modules"
+$env:SystemRoot = [IO.Path]::GetDirectoryName($system32)
+$env:Path = "$system32;$env:SystemRoot;$system32\Wbem;$system32\WindowsPowerShell\v1.0"
+$env:ProgramFiles = [Environment]::GetFolderPath('ProgramFiles')
+${env:ProgramFiles(x86)} = [Environment]::GetFolderPath('ProgramFilesX86')
 $ErrorActionPreference = 'Stop'
 try {
     $bytes = [IO.File]::ReadAllBytes('@PATH@')
@@ -396,10 +407,8 @@ if ([Environment]::OSVersion.Version.Build -lt 22000) {
 if ($MachineSetup) {
     if (-not $isElevated) { throw 'The administrator part was started without administrator rights.' }
 
-    # Do not find programs or modules through folders that a normal user can change.
-    $system32 = Join-Path $env:SystemRoot 'System32'
-    $env:Path = "$system32;$env:SystemRoot;$system32\Wbem;$system32\WindowsPowerShell\v1.0"
-    $env:PSModulePath = "$system32\WindowsPowerShell\v1.0\Modules"
+    # Get-ElevatedCommand has already limited where programs and modules are found.
+    Set-Location -LiteralPath ([Environment]::SystemDirectory)
 
     $WorkDir = New-ProtectedDirectory
     # Installers unpack themselves in the temp folder, so protect that too.
@@ -412,7 +421,6 @@ if ($MachineSetup) {
         Write-Host "The downloads and log files are kept in $WorkDir (administrators only)."
         throw
     }
-    Set-Location -LiteralPath $system32
     Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($script:RebootNeeded) { exit 3010 }
     exit 0

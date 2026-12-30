@@ -16,8 +16,8 @@
       - The eduVPN source code: only reports new changes, unless you give -SourceCommit
       - Windows and WiX: only reports whether updates are available
 
-    If one update fails, the others still run. Updates only reach eduVPN when you rebuild it with
-    its dependencies; the script ends with the commands for that.
+    If one update fails, the others still run, and the script ends with an error. Updates only reach eduVPN when you rebuild it with
+    its dependencies; if all went well, the script shows the commands for that.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\update-eduvpn-windows-build.ps1
@@ -54,7 +54,7 @@ $script:Failed = @()
 $script:Attention = @()
 
 
-# --- Helpers (the same as in the setup script, except Get-ElevatedCommand) ----
+# --- Helpers (from the setup script; Get-ElevatedCommand differs) -----------
 
 function Write-Step([string]$Text) {
     Write-Host ''
@@ -150,9 +150,20 @@ function New-ProtectedDirectory {
 function Get-ElevatedCommand {
     # Builds the command for the administrator part. It reads this script once, checks that it
     # is still the same file, and runs what it read. Changing the file meanwhile has no effect.
+    #
+    # PowerShell also looks for modules in the user's Documents folder, even for basic commands such
+    # as Join-Path. So the very first thing is to limit where programs and modules are found. Until
+    # then, use only .NET and no commands. The locations come from Windows itself, because a normal
+    # user can change environment variables.
     param([Parameter(Mandatory = $true)][string]$ScriptPath)
     $hash = (Get-FileHash -LiteralPath $ScriptPath -Algorithm SHA256).Hash
     $command = @'
+$system32 = [Environment]::SystemDirectory
+$env:PSModulePath = "$system32\WindowsPowerShell\v1.0\Modules"
+$env:SystemRoot = [IO.Path]::GetDirectoryName($system32)
+$env:Path = "$system32;$env:SystemRoot;$system32\Wbem;$system32\WindowsPowerShell\v1.0"
+$env:ProgramFiles = [Environment]::GetFolderPath('ProgramFiles')
+${env:ProgramFiles(x86)} = [Environment]::GetFolderPath('ProgramFilesX86')
 $ErrorActionPreference = 'Stop'
 try {
     $bytes = [IO.File]::ReadAllBytes('@PATH@')
@@ -257,26 +268,70 @@ function Update-Vcpkg {
     param([Parameter(Mandatory = $true)][string]$Git)
     if (-not (Test-Path -LiteralPath (Join-Path $VcpkgDir '.git'))) { throw "vcpkg was not found in $VcpkgDir." }
 
-    # Cleaning up deletes everything that is not part of vcpkg, so stop if someone put work there.
+    # Cleaning up deletes everything that is not part of vcpkg, also files that Git ignores. So make
+    # sure that this really is Microsoft's vcpkg, and stop if someone put work there.
+    $origin = [string](& $Git -C $VcpkgDir remote get-url origin)
+    if ($origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)microsoft/vcpkg(\.git)?/?$') {
+        throw "$VcpkgDir is not a clone of https://github.com/microsoft/vcpkg (origin: $origin). Nothing was changed. Give the right folder with -VcpkgDir."
+    }
+    $branch = [string](& $Git -C $VcpkgDir branch --show-current)
+    if ($branch -and $branch -ne 'master') { throw "$VcpkgDir is on branch $branch instead of master. Nothing was changed." }
     $changes = @(& $Git -C $VcpkgDir status --porcelain)
     if ($LASTEXITCODE -ne 0) { throw "git status failed in $VcpkgDir." }
     if ($changes.Count -gt 0) { throw "$VcpkgDir contains changes of your own. Move or undo them first: $($changes -join '; ')" }
 
     $before = [string](& $Git -C $VcpkgDir rev-parse HEAD)
-    if (-not [string](& $Git -C $VcpkgDir branch --show-current)) {
-        # Earlier versions of the setup script installed a fixed version instead of the branch.
-        Invoke-Native $Git @('-C', $VcpkgDir, 'switch', 'master')
-    }
-    Invoke-Native $Git @('-C', $VcpkgDir, 'pull', '--ff-only')
+    # Earlier versions of the setup script installed a fixed version instead of the branch.
+    if (-not $branch) { Invoke-Native $Git @('-C', $VcpkgDir, 'switch', 'master') }
+    Invoke-Native $Git @('-C', $VcpkgDir, 'pull', '--ff-only', 'origin', 'master')
     $after = [string](& $Git -C $VcpkgDir rev-parse HEAD)
 
-    if ($before -ne $after -or -not (Test-Path -LiteralPath (Join-Path $VcpkgDir 'vcpkg.exe'))) {
-        Invoke-Native $Git @('-C', $VcpkgDir, 'clean', '-fdxq')
-        Invoke-Native (Join-Path $VcpkgDir 'bootstrap-vcpkg.bat') @('-disableMetrics')
+    # Replaces bootstrap-vcpkg.bat, which runs its download without checking it. This is done every
+    # time, because the vcpkg.exe that is there now was never checked.
+    $metadata = Get-Content -LiteralPath (Join-Path $VcpkgDir 'scripts\vcpkg-tool-metadata.txt') -Raw
+    if ($metadata -notmatch '(?m)^VCPKG_TOOL_RELEASE_TAG=([0-9A-Za-z.-]+)\s*$') { throw 'Could not find which vcpkg.exe belongs to this version.' }
+    $tag = $Matches[1]
+    $WorkDir = Join-Path $env:TEMP ('eduvpn-update-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $WorkDir
+    try {
+        $file = Get-Download -Url "https://github.com/microsoft/vcpkg-tool/releases/download/$tag/vcpkg.exe" `
+            -FileName 'vcpkg.exe' -Signer 'Microsoft Corporation'
+        if ($before -ne $after) { Invoke-Native $Git @('-C', $VcpkgDir, 'clean', '-fdxq') }
+        Move-Item -LiteralPath $file -Destination (Join-Path $VcpkgDir 'vcpkg.exe') -Force
     }
+    catch {
+        # Do not leave an unchecked or outdated vcpkg.exe behind for the next build.
+        Remove-Item -LiteralPath (Join-Path $VcpkgDir 'vcpkg.exe') -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    finally {
+        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $null = New-Item -ItemType File -Path (Join-Path $VcpkgDir 'vcpkg.disable-metrics') -Force
+
     $port = Get-Content -LiteralPath (Join-Path $VcpkgDir 'ports\openssl\vcpkg.json') -Raw | ConvertFrom-Json
-    $version = $port.PSObject.Properties | Where-Object { $_.Name -like 'version*' } | Select-Object -First 1
-    Write-Host "vcpkg now builds OpenSSL $($version.Value). Supported versions: https://openssl-library.org/policies/releasestrat/"
+    $version = [string]($port.PSObject.Properties | Where-Object { $_.Name -like 'version*' } | Select-Object -First 1).Value
+    Assert-OpenSslSupported -Version $version
+}
+
+function Assert-OpenSslSupported {
+    # Fails if this OpenSSL series no longer gets security fixes, or if that cannot be determined.
+    param([Parameter(Mandatory = $true)][string]$Version)
+    $policy = 'See https://openssl-library.org/policies/releasestrat/'
+    if ($Version -notmatch '^(\d+\.\d+)\.') { throw "Unexpected OpenSSL version in vcpkg: $Version. $policy" }
+    $series = $Matches[1]
+    try { $all = Invoke-RestMethod -Uri 'https://endoflife.date/api/openssl.json' -UseBasicParsing }
+    catch { throw "vcpkg builds OpenSSL $Version, but could not check whether that is still supported: $_ $policy" }
+    $entry = $all | Where-Object { $_.cycle -eq $series } | Select-Object -First 1
+    $end = [DateTime]::MinValue
+    if (-not $entry -or -not [DateTime]::TryParseExact([string]$entry.eol, 'yyyy-MM-dd',
+            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$end)) {
+        throw "vcpkg builds OpenSSL $Version, but no end date is known for $series. $policy"
+    }
+    if ($end -le [DateTime]::Today) {
+        throw "vcpkg builds OpenSSL $Version, which has not been supported since $($entry.eol). Do not release eduVPN with it. $policy"
+    }
+    Write-Host "vcpkg builds OpenSSL $Version, supported until $($entry.eol)."
 }
 
 function Update-Source {
@@ -339,11 +394,8 @@ $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Admin
 if ($MachineSetup) {
     if (-not $isElevated) { throw 'The administrator part was started without administrator rights.' }
 
-    # Do not find programs or modules through folders that a normal user can change.
-    $system32 = Join-Path $env:SystemRoot 'System32'
-    $env:Path = "$system32;$env:SystemRoot;$system32\Wbem;$system32\WindowsPowerShell\v1.0"
-    $env:PSModulePath = "$system32\WindowsPowerShell\v1.0\Modules"
-    Set-Location -LiteralPath $system32
+    # Get-ElevatedCommand has already limited where programs and modules are found.
+    Set-Location -LiteralPath ([Environment]::SystemDirectory)
 
     $WorkDir = New-ProtectedDirectory
     # Installers unpack themselves in the temp folder, so protect that too.
@@ -408,10 +460,12 @@ if ($script:RebootNeeded) { Write-Host '  [TODO] Restart Windows before building
 foreach ($name in $script:Failed) { Write-Host "  [FAIL] $name" -ForegroundColor Red }
 
 Write-Host ''
+if ($script:Failed.Count -gt 0) {
+    throw "Do not build yet. Not everything was updated: $($script:Failed -join ', '). Solve this and run the script again."
+}
 Write-Host 'Updates only reach eduVPN when you rebuild it with its dependencies. In a NEW'
 Write-Host '"x64 Native Tools Command Prompt" for Visual Studio 2026, without administrator rights:'
 Write-Host "  cd /d `"$SourceDir`""
 Write-Host '  nmake clean cleandeps'
 Write-Host '  nmake builddeps'
 Write-Host '  nmake setup'
-if ($script:Failed.Count -gt 0) { throw "Not everything was updated: $($script:Failed -join ', ')." }

@@ -79,7 +79,7 @@ the license terms of the software it installs.
 
 What this does not protect against:
 
-- **vcpkg is not pinned or checked.** The script takes the newest state of the `master` branch from GitHub
+- **vcpkg is not pinned or checked during setup.** The setup script takes the newest state of the `master` branch from GitHub
   over HTTPS and runs vcpkg's own `bootstrap-vcpkg.bat`, which does not verify the `vcpkg.exe` it
   downloads. This happens without administrator rights, but vcpkg does build libraries that end up
   in eduVPN.
@@ -99,7 +99,7 @@ powershell -ExecutionPolicy Bypass -File .\update-eduvpn-windows-build.ps1
 
 | Component | Why it matters | What the script does |
 | --- | --- | --- |
-| vcpkg | Decides the version of OpenSSL and other libraries **inside eduVPN** | Updates it to the newest `master` |
+| vcpkg | Decides the version of OpenSSL and other libraries **inside eduVPN** | Updates it to the newest `master`, and fails if its OpenSSL series is end-of-life |
 | Go | Its standard library, including TLS, ends up **inside eduVPN** | Updates to the latest stable release |
 | eduVPN source code | Contains OpenVPN, WireGuard and eduvpn-common, and pins the Go version for WireGuard | Reports new changes; updates only with `-SourceCommit` |
 | Visual Studio 2026 (and 2022, if installed) | Its compilers and runtime libraries end up **inside eduVPN** | Updates every installed edition, also ones you use for other work |
@@ -108,8 +108,13 @@ powershell -ExecutionPolicy Bypass -File .\update-eduvpn-windows-build.ps1
 | WiX 3.14.1 | Builds the installers | Reports a newer version 3; none is expected, because WiX 3 is no longer developed |
 
 The same security rules apply as for the setup script: Visual Studio, Git and Go are updated as
-administrator after a signature check, the rest runs without administrator rights. If one update
-fails, the others still run, and the script lists at the end what failed or needs your attention.
+administrator after a signature check, the rest runs without administrator rights. The update script
+also downloads `vcpkg.exe` itself and requires a valid Microsoft signature, instead of running
+`bootstrap-vcpkg.bat`. If one update fails, the others still run. The script then ends with a list of
+what failed, and does not show the build commands: solve the problem and run it again before you build.
+
+The end-of-life dates for OpenSSL come from [endoflife.date](https://endoflife.date/openssl), a
+community website. If it cannot be reached, or does not know the version, the vcpkg update counts as failed.
 
 **Always rebuild afterwards.** An update does not change what you built earlier:
 
@@ -121,7 +126,7 @@ nmake setup
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `-VcpkgDir <path>` | `VCPKG_ROOT` | The vcpkg folder. Everything in it that is not part of vcpkg is deleted when there is an update. The script stops if it finds changes of your own there. |
+| `-VcpkgDir <path>` | `VCPKG_ROOT` | The vcpkg folder. Everything in it that is not part of vcpkg is deleted when there is an update. The script stops without changing anything if the folder is not a clone of Microsoft's vcpkg repository, is on another branch, or contains changes of your own. |
 | `-SourceDir <path>` | `%USERPROFILE%\source\repos\eduVPN` | The eduVPN source code. |
 | `-SourceCommit <hash>` | none | Move the source code to this commit. |
 
