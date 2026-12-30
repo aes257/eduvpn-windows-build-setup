@@ -56,6 +56,7 @@ the license terms of the software it installs.
 | Visual Studio 2026 Community | .NET and C++ desktop workloads, x64/x86 and ARM64 tools, Spectre-mitigated libraries, Windows 11 SDK, CMake and Python 3. Git too, if it is not installed yet. |
 | Go | Latest stable release. |
 | WiX Toolset 3.14.1 | WiX 4 and later do not work with eduVPN. |
+| Minisign 2.0.1 | In `C:\Program Files\Minisign`, which is added to the `PATH` of the computer. The eduVPN documentation only mentions it for signing, but without it every `nmake` command stops, `nmake builddeps` included. |
 | vcpkg | Latest version of its `master` branch. Also sets `VCPKG_ROOT` and the MSBuild integration for your account. |
 | eduVPN source code | A pinned commit, including submodules. |
 
@@ -70,7 +71,7 @@ the license terms of the software it installs.
   | --- | --- |
   | Visual Studio, .NET Framework 3.5 | Microsoft signature |
   | Go | Google signature, and the hash from go.dev |
-  | WiX | Hash fixed in the script |
+  | WiX, Minisign | Hash fixed in the script |
 
 - **Installers cannot be swapped after the check.** They are downloaded to, and unpacked in, a
   folder that only administrators can change.
@@ -197,8 +198,12 @@ Safer ways:
 
 ## Not included
 
-Code signing, Minisign and VirusTotal submission are not set up. The eduVPN documentation
+Code signing, a Minisign key and VirusTotal submission are not set up. The eduVPN documentation
 describes how to do that.
+
+**Creating a Minisign key:** use `minisign -G -E`, not `minisign -G` as the eduVPN documentation says.
+Since version 2, `-G` alone creates a new type of key in `minisign2.key`. The eduVPN build looks for
+`minisign.key`, and older versions of Minisign cannot verify the new signatures.
 
 ## Troubleshooting
 
@@ -209,5 +214,5 @@ describes how to do that.
   `Visual Studio 17 2022` generator. To install the 2022 Build Tools as well, change
   `$needs2022 = $false` in the script to `$needs2022 = (Test-NeedsVS2022)` and run it again.
 - **The build uses the wrong vcpkg:** remove *vcpkg package manager* in the Visual Studio Installer.
-- **`go`, `git` or `VCPKG_ROOT` is not found:** open a new command prompt, so that it picks up the
+- **`go`, `git`, `minisign` or `VCPKG_ROOT` is not found:** open a new command prompt, so that it picks up the
   changed environment.

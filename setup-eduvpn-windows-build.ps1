@@ -13,13 +13,14 @@
       - Visual Studio 2026 Community with the required workloads and components
       - Go (latest stable)
       - WiX Toolset 3.14.1
+      - Minisign (every nmake command needs it, also without a signing key)
 
     Everything else (as you, without administrator rights):
       - vcpkg, latest version of its master branch, with VCPKG_ROOT and MSBuild integration
       - The eduVPN source code with its submodules, at a pinned commit
 
     The script can be run again: whatever is already in place is skipped.
-    Code signing, Minisign and VirusTotal are not set up.
+    Code signing, a Minisign key and VirusTotal are not set up.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\setup-eduvpn-windows-build.ps1
@@ -58,6 +59,10 @@ $VcpkgUrl = 'https://github.com/microsoft/vcpkg.git'
 
 $WixUrl = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314.exe'
 $WixSha256 = '6BF6D03D6923D9EF827AE1D943B90B42B8EBB1B0F68EF6D55F868FA34C738A29'
+
+$MinisignUrl = 'https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip'
+$MinisignSha256 = 'C96DBA875B7B8AD9C0E5F1341182EE1854F03F8B0315DFD7FAA39A9770297BF9'
+$MinisignDir = Join-Path $env:ProgramFiles 'Minisign'
 
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $GoExe = Join-Path $env:ProgramFiles 'Go\bin\go.exe'
@@ -290,6 +295,50 @@ catch {
         '@VS2022@', $(if ($WithVS2022) { '$true' } else { '$false' }))
 }
 
+function Add-ToPathValue {
+    # Returns the PATH value with the folder added at the end, or unchanged if it is already there.
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Directory
+    )
+    $present = $Value -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }
+    if ($present -contains $Directory.TrimEnd('\')) { return $Value }
+    return (($Value.TrimEnd(';') + ';' + $Directory).TrimStart(';'))
+}
+
+function Add-MachinePath([string]$Directory) {
+    # Edits the registry, because SetEnvironmentVariable would replace %SystemRoot% and the like
+    # in the existing PATH by fixed folders.
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $old = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if (-not $old) { throw 'Could not read the PATH of this computer.' }
+        $new = Add-ToPathValue -Value $old -Directory $Directory
+        if ($new -cne $old) { $key.SetValue('Path', $new, [Microsoft.Win32.RegistryValueKind]::ExpandString) }
+    }
+    finally { $key.Close() }
+    # Removing a variable that does not exist changes nothing, but tells Windows to read PATH again.
+    [Environment]::SetEnvironmentVariable('EDUVPN_SETUP_REFRESH', $null, 'Machine')
+}
+
+function Install-Minisign {
+    # The eduVPN Makefile starts minisign.exe for every target, so nmake stops if it is not there.
+    $exe = Join-Path $MinisignDir 'minisign.exe'
+    if (Test-Path -LiteralPath $exe) {
+        Write-Host 'Already installed.'
+    }
+    else {
+        $file = Get-Download -Url $MinisignUrl -FileName 'minisign.zip' -Sha256 $MinisignSha256
+        $unpacked = Join-Path $WorkDir 'minisign'
+        Expand-Archive -LiteralPath $file -DestinationPath $unpacked
+        $null = New-Item -ItemType Directory -Path $MinisignDir -Force
+        # Copy and not move, so that the file gets the permissions of Program Files.
+        Copy-Item -LiteralPath (Join-Path $unpacked 'minisign-win64\x86_64\minisign.exe') -Destination $exe
+        Write-Host "Installed in $MinisignDir"
+    }
+    Add-MachinePath $MinisignDir
+}
+
 function Install-MachineSoftware {
     # The administrator part. It must not run anything from a folder that a normal user can change.
     Write-Step '.NET Framework 3.5'
@@ -348,6 +397,9 @@ function Install-MachineSoftware {
         $file = Get-Download -Url $WixUrl -FileName 'wix314.exe' -Sha256 $WixSha256
         Invoke-Installer -File $file -Arguments '/install /quiet /norestart'
     }
+
+    Write-Step 'Minisign'
+    Install-Minisign
 }
 
 function Install-Vcpkg {
@@ -368,6 +420,18 @@ function Install-Vcpkg {
     [Environment]::SetEnvironmentVariable('VCPKG_ROOT', $VcpkgDir, 'User')
 }
 
+function Get-EmptySubmodule {
+    # Returns the submodules without files. After an interrupted download, Git can consider an empty
+    # submodule up to date, so its own status is not enough.
+    param([Parameter(Mandatory = $true)][string]$Git)
+    foreach ($line in @(& $Git -C $SourceDir config --file .gitmodules --get-regexp 'path$')) {
+        $path = ($line -split ' ', 2)[1]
+        $files = Get-ChildItem -LiteralPath (Join-Path $SourceDir $path) -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne '.git' }
+        if (-not $files) { $path }
+    }
+}
+
 function Install-Source {
     param([Parameter(Mandatory = $true)][string]$Git)
     if (Test-Path -LiteralPath (Join-Path $SourceDir '.git')) {
@@ -382,9 +446,11 @@ function Install-Source {
         Invoke-Native $Git @('clone', '--no-checkout', $SourceUrl, $SourceDir)
         Invoke-Native $Git @('-C', $SourceDir, '-c', 'advice.detachedHead=false', 'checkout', '--detach', $SourceCommit)
     }
-    # Also completes an earlier run that was interrupted here.
-    if (-not (Test-Path -LiteralPath (Join-Path $SourceDir 'openvpn\CMakePresets.json'))) {
-        Invoke-Native $Git @('-C', $SourceDir, 'submodule', 'update', '--init', '--recursive')
+    # Also completes an earlier run that was interrupted here. Without --force, Git can leave them
+    # empty. Nothing is overwritten, because this only touches submodules without files.
+    $empty = @(Get-EmptySubmodule -Git $Git)
+    if ($empty.Count -gt 0) {
+        Invoke-Native $Git (@('-C', $SourceDir, 'submodule', 'update', '--init', '--recursive', '--force', '--') + $empty)
     }
 }
 
@@ -474,11 +540,12 @@ $checks = [ordered]@{
     'Git'                = [bool](Get-Git)
     'Go'                 = Test-Path -LiteralPath $GoExe
     'WiX Toolset'        = Test-Wix
+    'Minisign'           = Test-Path -LiteralPath (Join-Path $MinisignDir 'minisign.exe')
     'vcpkg'              = Test-Path -LiteralPath (Join-Path $VcpkgDir 'vcpkg.exe')
 }
 if (-not $SkipSource) {
     $checks['eduVPN source code'] = (Test-Path -LiteralPath (Join-Path $SourceDir 'Makefile')) -and
-        (Test-Path -LiteralPath (Join-Path $SourceDir 'openvpn\CMakePresets.json'))
+        @(Get-EmptySubmodule -Git $git).Count -eq 0
 }
 if ($needs2022) {
     $checks['Visual Studio 2022 Build Tools'] = [bool](Find-VisualStudio -Major 17 -Requires $VS2022Components)
