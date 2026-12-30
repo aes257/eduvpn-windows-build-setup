@@ -16,8 +16,8 @@
       - WiX Toolset 3.14.1
 
     Everything else (as you, without administrator rights):
-      - vcpkg, at a pinned version, with VCPKG_ROOT and MSBuild integration
-      - The eduVPN source code with its submodules
+      - vcpkg, latest version of its master branch, with VCPKG_ROOT and MSBuild integration
+      - The eduVPN source code with its submodules, at a pinned commit
 
     The script can be run again: whatever is already in place is skipped.
     Code signing, Minisign and VirusTotal are not set up.
@@ -43,9 +43,6 @@ param(
     # Never install the Visual Studio 2022 Build Tools.
     [switch]$SkipVS2022,
 
-    # Allow running everything as administrator, for accounts that are always elevated.
-    [switch]$AllowElevated,
-
     # Internal: used by the script when it starts its administrator part.
     [switch]$MachineSetup,
     [switch]$InstallVS2022
@@ -56,17 +53,15 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Makes Invoke-WebRequest much faster in PowerShell 5.1
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+# The eduVPN source code is pinned to a commit, which also fixes the commit of every submodule.
+# Review the changes before updating this.
 $SourceUrl = 'https://codeberg.org/eduVPN/windows.git'
+$SourceCommit = 'e1af84e554ff2d428cd8df88442176c8ee1488d6'   # master, 2026-11-12
+
+$VcpkgUrl = 'https://github.com/microsoft/vcpkg.git'
+
 $WixUrl = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314.exe'
 $WixSha256 = '6BF6D03D6923D9EF827AE1D943B90B42B8EBB1B0F68EF6D55F868FA34C738A29'
-
-# Pinned vcpkg release. Update these together: the tool version for a commit is listed in
-# its scripts/vcpkg-tool-metadata.txt. vcpkg also decides which OpenSSL version is built,
-# so keep this recent.
-$VcpkgUrl = 'https://github.com/microsoft/vcpkg.git'
-$VcpkgCommit = '9eec002df1cd109f8f104cd966a763daf9751489'   # 2026.10.16
-$VcpkgToolUrl = 'https://github.com/microsoft/vcpkg-tool/releases/download/2026-09-26/vcpkg.exe'
-$VcpkgToolSha256 = '2A4AE1467B9E797964C60C919D057B9E5DC1EC03F4B9632C1150026DB25201F2'
 
 $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $GoExe = Join-Path $env:ProgramFiles 'Go\bin\go.exe'
@@ -190,26 +185,15 @@ function Test-Wix {
 function Test-NeedsVS2022 {
     # The documentation only mentions Visual Studio 2026, but the CMake presets in the OpenVPN
     # submodule can name the "Visual Studio 17 2022" generator, which needs a 2022 installation.
-    # Looks at the local clone, or else at the version on Codeberg. If unsure, says yes.
+    # The pinned source code needs it, so the answer is yes unless a local clone says otherwise.
     $presets = Join-Path $SourceDir 'openvpn\CMakePresets.json'
-    try {
-        if (Test-Path -LiteralPath $presets) {
-            $text = Get-Content -LiteralPath $presets -Raw
-        }
-        else {
-            $submodule = Invoke-RestMethod -UseBasicParsing `
-                -Uri 'https://codeberg.org/api/v1/repos/eduVPN/windows/contents/openvpn?ref=master'
-            if ($submodule.sha -notmatch '^[0-9a-f]{40}$') { throw 'Unexpected answer from Codeberg.' }
-            $text = (Invoke-WebRequest -UseBasicParsing `
-                -Uri "https://codeberg.org/Amebis/OpenVPN/raw/commit/$($submodule.sha)/CMakePresets.json").Content
-        }
-        if ($text -notmatch '"configurePresets"') { throw 'Unexpected contents of CMakePresets.json.' }
-        return $text -match '"generator"\s*:\s*"Visual Studio 17 2022"'
-    }
-    catch {
-        Write-Warning "Could not check whether OpenVPN needs Visual Studio 2022, assuming it does. $_"
+    if (-not (Test-Path -LiteralPath $presets)) { return $true }
+    $text = Get-Content -LiteralPath $presets -Raw
+    if ($text -notmatch '"configurePresets"') {
+        Write-Warning "Unexpected contents of $presets, assuming that OpenVPN needs Visual Studio 2022."
         return $true
     }
+    return $text -match '"generator"\s*:\s*"Visual Studio 17 2022"'
 }
 
 function Find-VisualStudio {
@@ -361,27 +345,40 @@ function Install-MachineSoftware {
 
 function Install-Vcpkg {
     param([Parameter(Mandatory = $true)][string]$Git)
-    $exe = Join-Path $VcpkgDir 'vcpkg.exe'
     if (Test-Path -LiteralPath (Join-Path $VcpkgDir '.git')) {
         Write-Host "Already present, version left unchanged: $VcpkgDir"
     }
     else {
-        Invoke-Native $Git @('clone', '--no-checkout', $VcpkgUrl, $VcpkgDir)
-        Invoke-Native $Git @('-C', $VcpkgDir, 'checkout', '--detach', $VcpkgCommit)
+        # The master branch, so that the update steps in the eduVPN documentation (git pull) work.
+        Invoke-Native $Git @('clone', '--branch', 'master', $VcpkgUrl, $VcpkgDir)
     }
+    $exe = Join-Path $VcpkgDir 'vcpkg.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
-        $head = [string](& $Git -C $VcpkgDir rev-parse HEAD)
-        if ($head -ne $VcpkgCommit) {
-            throw "$VcpkgDir is not at the version this script expects. Remove that folder, or run bootstrap-vcpkg.bat in it yourself, and try again."
-        }
-        # Replaces bootstrap-vcpkg.bat, which runs its download without checking it.
-        $file = Get-Download -Url $VcpkgToolUrl -FileName 'vcpkg.exe' `
-            -Sha256 $VcpkgToolSha256 -Signer 'Microsoft Corporation'
-        Move-Item -LiteralPath $file -Destination $exe
+        # Downloads the vcpkg.exe that belongs to this version.
+        Invoke-Native (Join-Path $VcpkgDir 'bootstrap-vcpkg.bat') @('-disableMetrics')
     }
-    $null = New-Item -ItemType File -Path (Join-Path $VcpkgDir 'vcpkg.disable-metrics') -Force
     Invoke-Native $exe @('integrate', 'install')
     [Environment]::SetEnvironmentVariable('VCPKG_ROOT', $VcpkgDir, 'User')
+}
+
+function Install-Source {
+    param([Parameter(Mandatory = $true)][string]$Git)
+    if (Test-Path -LiteralPath (Join-Path $SourceDir '.git')) {
+        $head = [string](& $Git -C $SourceDir rev-parse HEAD)
+        if ($head -ne $SourceCommit) {
+            Write-Warning "$SourceDir is left unchanged. It is not at the commit this script pins ($SourceCommit)."
+            return
+        }
+        Write-Host "Already present: $SourceDir"
+    }
+    else {
+        Invoke-Native $Git @('clone', '--no-checkout', $SourceUrl, $SourceDir)
+        Invoke-Native $Git @('-C', $SourceDir, '-c', 'advice.detachedHead=false', 'checkout', '--detach', $SourceCommit)
+    }
+    # Also completes an earlier run that was interrupted here.
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceDir 'openvpn\CMakePresets.json'))) {
+        Invoke-Native $Git @('-C', $SourceDir, 'submodule', 'update', '--init', '--recursive')
+    }
 }
 
 
@@ -428,8 +425,8 @@ if ($MachineSetup) {
 
 # --- User part --------------------------------------------------------------
 
-if ($isElevated -and -not $AllowElevated) {
-    throw 'Run this script from a normal PowerShell window, not as administrator. It asks for administrator rights when it needs them. If this account is always elevated, add -AllowElevated.'
+if ($isElevated) {
+    throw 'Run this script from a normal PowerShell window, not as administrator. It asks for administrator rights when it needs them. If this account is always elevated, use a standard account instead.'
 }
 if ($VcpkgDir -notmatch '^[A-Za-z]:\\\S+$') {
     throw "The vcpkg folder must be a full path without spaces (now: $VcpkgDir). Choose another one with -VcpkgDir."
@@ -451,24 +448,12 @@ Write-Host 'Finished.'
 $git = Get-Git
 if (-not $git) { throw 'Git for Windows was not found after installing Visual Studio.' }
 
-$WorkDir = Join-Path $env:TEMP ('eduvpn-setup-' + [Guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $WorkDir
-try {
-    Write-Step 'vcpkg'
-    Install-Vcpkg -Git $git
-}
-finally {
-    Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
-}
+Write-Step 'vcpkg'
+Install-Vcpkg -Git $git
 
 if (-not $SkipSource) {
     Write-Step 'eduVPN source code'
-    if (Test-Path -LiteralPath (Join-Path $SourceDir '.git')) {
-        Write-Host "Already present, left unchanged: $SourceDir"
-    }
-    else {
-        Invoke-Native $git @('clone', '--recurse-submodules', $SourceUrl, $SourceDir)
-    }
+    Install-Source -Git $git
 }
 
 
@@ -513,4 +498,5 @@ Write-Host 'Done. Open a NEW "x64 Native Tools Command Prompt" for Visual Studio
 if (-not $SkipSource) { Write-Host "  cd /d `"$SourceDir`"" }
 Write-Host '  nmake builddeps'
 Write-Host '  nmake setup        (MSI packages and EXE installer, in bin\Setup)'
-Write-Host 'For debugging, run "nmake register" from the same prompt started as administrator.'
+Write-Host 'Run these without administrator rights. Use "nmake register" only in a virtual machine: it runs'
+Write-Host 'the build as administrator and installs services that run from the source folder. See the README.'
