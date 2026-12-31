@@ -10,6 +10,7 @@
       - Visual Studio 2026, and 2022 if it is installed (compilers, Windows SDK, CMake, MSBuild)
       - Git for Windows
       - Go (latest stable)
+      - Python 3 (latest stable)
       - Minisign
 
     Everything else (as you, without administrator rights):
@@ -18,7 +19,7 @@
       - Windows and WiX: only reports whether updates are available
 
     It first compares versions, and downloads and installs only what is out of date. If Visual Studio,
-    Git, Go and Minisign are all up to date, there is no administrator prompt.
+    Git, Go, Python and Minisign are all up to date, there is no administrator prompt.
 
     If one update fails, the others still run, and the script ends with an error. Updates only reach eduVPN when you rebuild it with
     its dependencies; if all went well, the script shows the commands for that.
@@ -305,7 +306,7 @@ function Update-Go {
         -Arguments "/i `"$file`" /passive /norestart"
 }
 
-# The next four functions are the same as in the setup script.
+# The next functions, up to Install-Minisign, are the same as in the setup script.
 
 function Add-ToPathValue {
     # Returns the PATH value with the folder added at the end, or unchanged if it is already there.
@@ -331,6 +332,62 @@ function Add-MachinePath([string]$Directory) {
     finally { $key.Close() }
     # Removing a variable that does not exist changes nothing, but tells Windows to read PATH again.
     [Environment]::SetEnvironmentVariable('EDUVPN_SETUP_REFRESH', $null, 'Machine')
+}
+
+function Get-InstalledPython {
+    # Returns the version and folder of the newest Python 3 that is installed for all users.
+    Get-ChildItem 'HKLM:\SOFTWARE\Python\PythonCore' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '^3\.\d+$' } |
+        ForEach-Object {
+            $version = [string]$_.GetValue('Version')
+            $install = $_.OpenSubKey('InstallPath')
+            if ($install) {
+                $folder = [string]$install.GetValue('')
+                if ($version -match '^3\.\d+\.\d+$' -and $folder -and (Test-Path -LiteralPath (Join-Path $folder 'python.exe'))) {
+                    New-Object PSObject -Property @{ Version = [version]$version; Folder = $folder }
+                }
+            }
+        } | Sort-Object Version -Descending | Select-Object -First 1
+}
+
+function Get-PythonUpdate {
+    # Returns the installer of the latest stable Python 3, or nothing if that is installed.
+    $all = Invoke-RestMethod -UseBasicParsing `
+        -Uri 'https://www.python.org/api/v2/downloads/release/?is_published=true&pre_release=false&version=3'
+    $releases = $all | ForEach-Object { $_ } | Where-Object { $_.name -match '^Python 3\.\d+\.\d+$' } |
+        Sort-Object { [version]($_.name -replace '^Python ') } -Descending
+    foreach ($release in $releases) {
+        $id = ($release.resource_uri.TrimEnd('/') -split '/')[-1]
+        $files = Invoke-RestMethod -UseBasicParsing -Uri "https://www.python.org/api/v2/downloads/release_file/?release=$id"
+        $file = $files | ForEach-Object { $_ } | Where-Object { $_.url -match '/python-[0-9.]+-amd64\.exe$' } | Select-Object -First 1
+        # Python is replacing this kind of installer by an install manager for one user. Until this
+        # script supports that, use the newest version that still has an installer.
+        if ($file) { break }
+        Write-Warning "$($release.name) has no installer for all users, trying an older version."
+    }
+    if (-not $file) { throw 'No Python installer found on python.org.' }
+
+    $latest = [version]($release.name -replace '^Python ')
+    $installed = Get-InstalledPython
+    if ($installed -and $installed.Version -ge $latest) { Write-Host "Python $($installed.Version): up to date"; return }
+    $label = if ($installed) { $installed.Version } else { '(not installed for all users)' }
+    Write-Host "Python ${label}: $latest is available"
+    return $file
+}
+
+function Install-Python {
+    # The OpenVPN build runs python.exe, so it must be on the PATH. The Python that comes with Visual
+    # Studio is not, and it is version 3.9, which no longer gets security fixes.
+    $update = Get-PythonUpdate
+    if ($update) {
+        # The hash comes from the same site as the file, so the signature is what really counts.
+        $file = Get-Download -Url $update.url -FileName 'python.exe' -Sha256 $update.sha256_sum -Signer 'Python Software Foundation'
+        Invoke-Installer -File $file -Arguments '/quiet InstallAllUsers=1 PrependPath=1 Include_test=0'
+    }
+    $installed = Get-InstalledPython
+    if (-not $installed) { throw 'Python was not found after installing it.' }
+    # Only needed if Python was installed earlier without this option.
+    Add-MachinePath $installed.Folder
 }
 
 function Get-MinisignUpdate {
@@ -376,7 +433,7 @@ function Test-MachineUpdate {
     # Tells whether the administrator part has anything to do. If a check fails, the answer is yes:
     # the administrator part checks again and reports the problem.
     $needed = $false
-    foreach ($check in { Get-VisualStudioUpdate }, { Get-GitUpdate }, { Get-GoUpdate }, { Get-MinisignUpdate }) {
+    foreach ($check in { Get-VisualStudioUpdate }, { Get-GitUpdate }, { Get-GoUpdate }, { Get-PythonUpdate }, { Get-MinisignUpdate }) {
         try { if (@(& $check).Count -gt 0) { $needed = $true } }
         catch { Write-Host "Check failed: $_"; $needed = $true }
     }
@@ -549,6 +606,7 @@ if ($MachineSetup) {
     Invoke-Update 'Visual Studio' { Update-VisualStudio }
     Invoke-Update 'Git for Windows' { Update-Git }
     Invoke-Update 'Go' { Update-Go }
+    Invoke-Update 'Python' { Install-Python }
     Invoke-Update 'Minisign' { Install-Minisign }
 
     if ($script:Failed.Count -gt 0) {
@@ -572,7 +630,7 @@ if (Get-Process -Name 'devenv' -ErrorAction SilentlyContinue) {
 if (-not $VcpkgDir) { $VcpkgDir = [Environment]::GetEnvironmentVariable('VCPKG_ROOT', 'User') }
 if (-not $VcpkgDir) { $VcpkgDir = Join-Path $env:USERPROFILE 'vcpkg' }
 
-Invoke-Update 'Visual Studio, Git, Go and Minisign' {
+Invoke-Update 'Visual Studio, Git, Go, Python and Minisign' {
     if (-not (Test-MachineUpdate)) { return }
     Write-Host 'Updating. A new window opens after the administrator prompt.'
     $script:Updated = $true

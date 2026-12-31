@@ -13,6 +13,7 @@
       - Visual Studio 2026 Community with the required workloads and components
       - Go (latest stable)
       - WiX Toolset 3.14.1
+      - Python 3 (latest stable, for OpenVPN)
       - Minisign, latest release (every nmake command needs it, also without a signing key)
 
     Everything else (as you, without administrator rights):
@@ -77,7 +78,6 @@ $VS2026Components = @(
     'Microsoft.VisualStudio.Component.VC.Runtimes.ARM64.Spectre'
     'Microsoft.VisualStudio.Component.VC.CMake.Project'
     'Microsoft.VisualStudio.Component.Windows11SDK.26100'
-    'Component.CPython39.x64'
     # Not in the documentation, but the C# projects target 4.8 and (for ARM64) 4.8.1.
     'Microsoft.Net.Component.4.8.TargetingPack'
     'Microsoft.Net.Component.4.8.1.TargetingPack'
@@ -319,6 +319,62 @@ function Add-MachinePath([string]$Directory) {
     [Environment]::SetEnvironmentVariable('EDUVPN_SETUP_REFRESH', $null, 'Machine')
 }
 
+function Get-InstalledPython {
+    # Returns the version and folder of the newest Python 3 that is installed for all users.
+    Get-ChildItem 'HKLM:\SOFTWARE\Python\PythonCore' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '^3\.\d+$' } |
+        ForEach-Object {
+            $version = [string]$_.GetValue('Version')
+            $install = $_.OpenSubKey('InstallPath')
+            if ($install) {
+                $folder = [string]$install.GetValue('')
+                if ($version -match '^3\.\d+\.\d+$' -and $folder -and (Test-Path -LiteralPath (Join-Path $folder 'python.exe'))) {
+                    New-Object PSObject -Property @{ Version = [version]$version; Folder = $folder }
+                }
+            }
+        } | Sort-Object Version -Descending | Select-Object -First 1
+}
+
+function Get-PythonUpdate {
+    # Returns the installer of the latest stable Python 3, or nothing if that is installed.
+    $all = Invoke-RestMethod -UseBasicParsing `
+        -Uri 'https://www.python.org/api/v2/downloads/release/?is_published=true&pre_release=false&version=3'
+    $releases = $all | ForEach-Object { $_ } | Where-Object { $_.name -match '^Python 3\.\d+\.\d+$' } |
+        Sort-Object { [version]($_.name -replace '^Python ') } -Descending
+    foreach ($release in $releases) {
+        $id = ($release.resource_uri.TrimEnd('/') -split '/')[-1]
+        $files = Invoke-RestMethod -UseBasicParsing -Uri "https://www.python.org/api/v2/downloads/release_file/?release=$id"
+        $file = $files | ForEach-Object { $_ } | Where-Object { $_.url -match '/python-[0-9.]+-amd64\.exe$' } | Select-Object -First 1
+        # Python is replacing this kind of installer by an install manager for one user. Until this
+        # script supports that, use the newest version that still has an installer.
+        if ($file) { break }
+        Write-Warning "$($release.name) has no installer for all users, trying an older version."
+    }
+    if (-not $file) { throw 'No Python installer found on python.org.' }
+
+    $latest = [version]($release.name -replace '^Python ')
+    $installed = Get-InstalledPython
+    if ($installed -and $installed.Version -ge $latest) { Write-Host "Python $($installed.Version): up to date"; return }
+    $label = if ($installed) { $installed.Version } else { '(not installed for all users)' }
+    Write-Host "Python ${label}: $latest is available"
+    return $file
+}
+
+function Install-Python {
+    # The OpenVPN build runs python.exe, so it must be on the PATH. The Python that comes with Visual
+    # Studio is not, and it is version 3.9, which no longer gets security fixes.
+    $update = Get-PythonUpdate
+    if ($update) {
+        # The hash comes from the same site as the file, so the signature is what really counts.
+        $file = Get-Download -Url $update.url -FileName 'python.exe' -Sha256 $update.sha256_sum -Signer 'Python Software Foundation'
+        Invoke-Installer -File $file -Arguments '/quiet InstallAllUsers=1 PrependPath=1 Include_test=0'
+    }
+    $installed = Get-InstalledPython
+    if (-not $installed) { throw 'Python was not found after installing it.' }
+    # Only needed if Python was installed earlier without this option.
+    Add-MachinePath $installed.Folder
+}
+
 function Get-MinisignUpdate {
     # Returns the latest Minisign release, or nothing if that is installed.
     #
@@ -416,6 +472,9 @@ function Install-MachineSoftware {
         $file = Get-Download -Url $WixUrl -FileName 'wix314.exe' -Sha256 $WixSha256
         Invoke-Installer -File $file -Arguments '/install /quiet /norestart'
     }
+
+    Write-Step 'Python'
+    Install-Python
 
     Write-Step 'Minisign'
     Install-Minisign
@@ -559,6 +618,7 @@ $checks = [ordered]@{
     'Git'                = [bool](Get-Git)
     'Go'                 = Test-Path -LiteralPath $GoExe
     'WiX Toolset'        = Test-Wix
+    'Python'             = [bool](Get-InstalledPython)
     'Minisign'           = Test-Path -LiteralPath (Join-Path $MinisignDir 'minisign.exe')
     'vcpkg'              = Test-Path -LiteralPath (Join-Path $VcpkgDir 'vcpkg.exe')
 }

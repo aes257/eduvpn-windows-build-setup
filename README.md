@@ -53,9 +53,10 @@ the license terms of the software it installs.
 | Component | Notes |
 | --- | --- |
 | .NET Framework 3.5 | Needed by WiX. A Windows feature up to 25H2, a separate installer from 26H1. |
-| Visual Studio 2026 Community | .NET and C++ desktop workloads, x64/x86 and ARM64 tools, Spectre-mitigated libraries, Windows 11 SDK, CMake and Python 3. Git too, if it is not installed yet. |
+| Visual Studio 2026 Community | .NET and C++ desktop workloads, x64/x86 and ARM64 tools, Spectre-mitigated libraries, Windows 11 SDK and CMake. Git too, if it is not installed yet. |
 | Go | Latest stable release. |
 | WiX Toolset 3.14.1 | WiX 4 and later do not work with eduVPN. |
+| Python 3 | Latest stable version, for all users and on the `PATH`. OpenVPN's build needs it. |
 | Minisign | Latest official release, in `C:\Program Files\Minisign`, which is added to the `PATH` of the computer. The eduVPN documentation only mentions it for signing, but without it every `nmake` command stops, `nmake builddeps` included. |
 | vcpkg | Latest version of its `master` branch. Also sets `VCPKG_ROOT` and the MSBuild integration for your account. |
 | eduVPN source code | A pinned commit, including submodules. |
@@ -71,6 +72,7 @@ the license terms of the software it installs.
   | --- | --- |
   | Visual Studio, .NET Framework 3.5 | Microsoft signature |
   | Go | Google signature, and the hash from go.dev |
+  | Python | Python Software Foundation signature, and the hash from python.org |
   | WiX | Hash fixed in the script |
   | Minisign | Hash from GitHub, the same site as the download. This detects a damaged file, but not a tampered release. The script never runs Minisign as administrator. |
 
@@ -106,14 +108,15 @@ powershell -ExecutionPolicy Bypass -File .\update-eduvpn-windows-build.ps1
 | eduVPN source code | Contains OpenVPN, WireGuard and eduvpn-common, and pins the Go version for WireGuard | Reports new changes; updates only with `-SourceCommit` |
 | Visual Studio 2026 (and 2022, if installed) | Its compilers and runtime libraries end up **inside eduVPN** | Updates every installed edition, also ones you use for other work |
 | Git for Windows | Processes downloaded source code | Updates to the latest release |
+| Python 3 | Runs scripts during the OpenVPN build | Updates to the latest stable version |
 | Minisign | Signs releases, and runs with every `nmake` command | Updates to the latest release |
 | Windows, with .NET Framework | Protects the build computer itself | Reports waiting updates; install them in Settings |
 | WiX 3.14.1 | Builds the installers | Reports a newer version 3; none is expected, because WiX 3 is no longer developed |
 
 The script first compares versions, and downloads and installs only what is out of date. If Visual
-Studio, Git, Go and Minisign are all up to date, there is no administrator prompt.
+Studio, Git, Go, Python and Minisign are all up to date, there is no administrator prompt.
 
-The same security rules apply as for the setup script: Visual Studio, Git and Go are updated as
+The same security rules apply as for the setup script: Visual Studio, Git, Go and Python are updated as
 administrator after a signature check, and Minisign after a hash check. The rest runs without
 administrator rights. The update script
 also downloads `vcpkg.exe` itself and requires a valid Microsoft signature, instead of running
@@ -165,6 +168,9 @@ last version of a branch that is no longer supported.
 ## Differences from the eduVPN documentation
 
 - **.NET Framework 4.8 and 4.8.1 targeting packs** are added, because the C# projects target them.
+- **Python** is the latest stable version from python.org. The documentation selects the Python in Visual
+  Studio, but that is version 3.9, which is no longer supported, and it is not on the `PATH`. A new
+  3.x version is installed next to an older one, which you can remove in Windows Settings.
 - **The source code** is pinned instead of the latest version.
 - **vcpkg** goes in your user folder instead of `C:\ProgramData`, where other users of the computer
   could create the folder first.
@@ -220,5 +226,5 @@ Since version 2, `-G` alone creates a new type of key in `minisign2.key`. The ed
   `Visual Studio 17 2022` generator. To install the 2022 Build Tools as well, change
   `$needs2022 = $false` in the script to `$needs2022 = (Test-NeedsVS2022)` and run it again.
 - **The build uses the wrong vcpkg:** remove *vcpkg package manager* in the Visual Studio Installer.
-- **`go`, `git`, `minisign` or `VCPKG_ROOT` is not found:** open a new command prompt, so that it picks up the
+- **`go`, `git`, `python`, `minisign` or `VCPKG_ROOT` is not found:** open a new command prompt, so that it picks up the
   changed environment.
